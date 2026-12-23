@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { startTestServer } from './helpers.js';
+import { startTestServer, addUser } from './helpers.js';
 import { openDb } from '../server/db.js';
 
 test('digest includes early IST leads when server TZ is UTC', async () => {
@@ -58,4 +58,42 @@ test('leadsToday is shared across app instances and counts from IST midnight', a
 
   await a.close();
   await b.close();
+});
+
+test('GET /api/leads uses a single query with owner_name and notes_count', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+  addUser(t.db, { id: 2, role: 'member', team: 'sales' });
+
+  const insertLead = t.db.prepare(
+    'INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)',
+  );
+  const ids = [];
+  for (let i = 0; i < 10; i++) {
+    ids.push(
+      Number(insertLead.run(`Lead ${i}`, `l${i}@mail.example`, 'Hi', 'sales', i % 2 === 0 ? 2 : null).lastInsertRowid),
+    );
+  }
+  t.db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)').run(ids[0], 1, 'Note 1', 'Note 1');
+  t.db.prepare('INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)').run(ids[0], 1, 'Note 2', 'Note 2');
+
+  let queries = 0;
+  const origPrepare = t.db.prepare.bind(t.db);
+  t.db.prepare = (...args) => {
+    queries += 1;
+    return origPrepare(...args);
+  };
+
+  const res = await t.request('/api/leads', { userId: 1 });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.length, 10);
+  assert.equal(queries, 2);
+
+  const byId = new Map(res.body.map((l) => [l.id, l]));
+  assert.equal(byId.get(ids[0]).owner_name, 'User 2');
+  assert.equal(byId.get(ids[0]).notes_count, 2);
+  assert.equal(byId.get(ids[1]).owner_name, null);
+  assert.equal(byId.get(ids[1]).notes_count, 0);
+
+  await t.close();
 });
