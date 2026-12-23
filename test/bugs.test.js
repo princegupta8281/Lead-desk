@@ -169,3 +169,66 @@ test('migration backfills notes.content from body for existing notes', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('concurrent duplicate submission_id creates one lead and sends one email', async () => {
+  const t = await startTestServer();
+  const payload = {
+    name: 'Dup User',
+    email: 'dup@mail.example',
+    message: 'Hello',
+    submission_id: 'sub-123',
+  };
+
+  const [r1, r2] = await Promise.all([
+    t.request('/api/leads', { method: 'POST', body: payload }),
+    t.request('/api/leads', { method: 'POST', body: payload }),
+  ]);
+
+  assert.deepEqual([r1.status, r2.status].sort(), [200, 201]);
+  assert.equal(r1.body.id, r2.body.id);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+  const e1 = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'Empty 1', email: 'e1@mail.example', message: 'Hi', submission_id: '' },
+  });
+  const e2 = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'Empty 2', email: 'e2@mail.example', message: 'Hi', submission_id: '' },
+  });
+  assert.equal(e1.status, 201);
+  assert.equal(e2.status, 201);
+  assert.notEqual(e1.body.id, e2.body.id);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads WHERE submission_id IS NULL').get().n, 2);
+
+  await t.close();
+});
+
+test('migration 005 nulls duplicate submission_ids without deleting rows', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lead-desk-mig-'));
+  try {
+    for (const file of ['001_init.sql', '002_notes.sql', '003_notes_content.sql', '004_notes_content_backfill.sql']) {
+      copyFileSync(join('server', 'migrations', file), join(dir, file));
+    }
+
+    const db = openDb(':memory:');
+    migrate(db, dir);
+    const ins = db.prepare('INSERT INTO leads (name, email, message, submission_id) VALUES (?, ?, ?, ?)');
+    const first = Number(ins.run('A', 'a@mail.example', 'Hi', 'dup-1').lastInsertRowid);
+    const second = Number(ins.run('B', 'b@mail.example', 'Hi', 'dup-1').lastInsertRowid);
+    const third = Number(ins.run('C', 'c@mail.example', 'Hi', 'dup-1').lastInsertRowid);
+
+    migrate(db);
+
+    const rows = db.prepare('SELECT id, submission_id FROM leads ORDER BY id').all();
+    assert.deepEqual(rows.map((r) => ({ id: r.id, submission_id: r.submission_id })), [
+      { id: first, submission_id: 'dup-1' },
+      { id: second, submission_id: null },
+      { id: third, submission_id: null },
+    ]);
+    assert.throws(() => ins.run('D', 'd@mail.example', 'Hi', 'dup-1'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
