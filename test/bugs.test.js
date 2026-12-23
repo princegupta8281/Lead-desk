@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startTestServer, addUser } from './helpers.js';
-import { openDb } from '../server/db.js';
+import { openDb, migrate } from '../server/db.js';
+import { mkdtempSync, copyFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 test('digest includes early IST leads when server TZ is UTC', async () => {
   const prevTz = process.env.TZ;
@@ -140,4 +143,29 @@ test('managers only see their team leads and leadScope guards detail and notes',
   );
 
   await t.close();
+});
+
+test('migration backfills notes.content from body for existing notes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lead-desk-mig-'));
+  try {
+    copyFileSync(join('server', 'migrations', '001_init.sql'), join(dir, '001_init.sql'));
+    copyFileSync(join('server', 'migrations', '002_notes.sql'), join(dir, '002_notes.sql'));
+
+    const db = openDb(':memory:');
+    migrate(db, dir);
+    addUser(db, { id: 1, role: 'admin', team: 'sales' });
+    const leadId = Number(
+      db
+        .prepare('INSERT INTO leads (name, email, message, team) VALUES (?, ?, ?, ?)')
+        .run('Lead', 'l@mail.example', 'Hi', 'sales').lastInsertRowid,
+    );
+    db.prepare('INSERT INTO notes (lead_id, author_id, body) VALUES (?, ?, ?)').run(leadId, 1, 'Original note');
+
+    migrate(db);
+    const note = db.prepare('SELECT body, content FROM notes WHERE lead_id = ?').get(leadId);
+    assert.equal(note.content, 'Original note');
+    assert.equal(note.body, 'Original note');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
