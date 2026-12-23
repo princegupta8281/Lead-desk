@@ -97,3 +97,47 @@ test('GET /api/leads uses a single query with owner_name and notes_count', async
 
   await t.close();
 });
+
+test('managers only see their team leads and leadScope guards detail and notes', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+  addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+  addUser(t.db, { id: 3, role: 'manager', team: 'accounts' });
+  addUser(t.db, { id: 4, role: 'member', team: 'sales' });
+
+  const salesLeadId = Number(
+    t.db
+      .prepare('INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)')
+      .run('Sales Lead', 's@mail.example', 'Hi', 'sales', 4).lastInsertRowid,
+  );
+  const accountsLeadId = Number(
+    t.db
+      .prepare('INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)')
+      .run('Accounts Lead', 'a@mail.example', 'Hi', 'accounts', 3).lastInsertRowid,
+  );
+
+  const adminList = await t.request('/api/leads', { userId: 1 });
+  assert.equal(adminList.body.length, 2);
+
+  const managerList = await t.request('/api/leads', { userId: 2 });
+  assert.equal(managerList.status, 200);
+  assert.deepEqual(managerList.body.map((l) => l.id), [salesLeadId]);
+
+  assert.equal((await t.request(`/api/leads/${accountsLeadId}`, { userId: 2 })).status, 404);
+  assert.equal(
+    (await t.request(`/api/leads/${accountsLeadId}/notes`, { method: 'POST', userId: 2, body: { text: 'No' } })).status,
+    404,
+  );
+  assert.equal((await t.request(`/api/leads/${salesLeadId}`, { userId: 2 })).status, 200);
+  assert.equal(
+    (await t.request(`/api/leads/${salesLeadId}/notes`, { method: 'POST', userId: 2, body: { text: 'Ok' } })).status,
+    201,
+  );
+  assert.equal((await t.request(`/api/leads/${accountsLeadId}`, { userId: 4 })).status, 404);
+  assert.equal(
+    (await t.request(`/api/leads/${accountsLeadId}/notes`, { method: 'POST', userId: 4, body: { text: 'No' } })).status,
+    404,
+  );
+
+  await t.close();
+});
